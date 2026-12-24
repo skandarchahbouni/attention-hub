@@ -2,44 +2,35 @@ import torch
 import torch.nn as nn
 
 
-class SelfAttention(nn.Module):
-    """Single-head self-attention with learned query, key and value projections."""
-
-    def __init__(self, embed_dim, head_size):
-        super().__init__()
-        self.query = nn.Linear(embed_dim, head_size, bias=False)  # what a token looks for
-        self.key = nn.Linear(embed_dim, head_size, bias=False)    # what a token is matched on
-        self.value = nn.Linear(embed_dim, head_size, bias=False)  # what a token passes on
-
-    def forward(self, x):
-        # x: (B, T, C) = (batch, tokens, embedding dim)
-        q = self.query(x)                        # (B, T, H) H = head size
-        k = self.key(x)                          # (B, T, H)
-        v = self.value(x)                        # (B, T, H)
-        scores = q @ k.transpose(-2, -1)         # (B, T, T) match of every query with every key
-        weights = torch.softmax(scores, dim=-1)  # (B, T, T) each row sums to 1
-        out = weights @ v                        # (B, T, H) weighted average of the values
-        return out
-
-
 class MultiHeadAttention(nn.Module):
-    """Naive multi-head attention: run the heads one by one in a for loop."""
+    """Multi-head attention: all heads computed in parallel, no for loop."""
 
     def __init__(self, embed_dim, num_heads):
         super().__init__()
         assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
-        head_size = embed_dim // num_heads
-        self.heads = nn.ModuleList([SelfAttention(embed_dim, head_size) for _ in range(num_heads)])
+        self.num_heads = num_heads
+        self.head_size = embed_dim // num_heads
+        # one (C, C) layer holds the projections of all the heads
+        self.query = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.key = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.value = nn.Linear(embed_dim, embed_dim, bias=False)
         self.proj = nn.Linear(embed_dim, embed_dim, bias=False)  # mixes the heads' outputs
 
+    def split_heads(self, t):
+        B, T, C = t.shape
+        t = t.view(B, T, self.num_heads, self.head_size)  # (B, T, N, H)
+        return t.transpose(1, 2)                          # (B, N, T, H)
+
     def forward(self, x):
-        # x: (B, T, C)
-        head_outputs = []
-        for head in self.heads:
-            head_outputs.append(head(x))         # (B, T, H) H = C // num_heads
-        concat = torch.cat(head_outputs, dim=-1) # (B, T, C) heads side by side
-        out = self.proj(concat)                  # (B, T, C)
-        return out
+        B, T, C = x.shape
+        q = self.split_heads(self.query(x))      # (B, N, T, H)
+        k = self.split_heads(self.key(x))        # (B, N, T, H)
+        v = self.split_heads(self.value(x))      # (B, N, T, H)
+        scores = q @ k.transpose(-2, -1)         # (B, N, T, T) every head at once
+        weights = torch.softmax(scores, dim=-1)  # (B, N, T, T)
+        out = weights @ v                        # (B, N, T, H)
+        concat = out.transpose(1, 2).contiguous().view(B, T, C)  # (B, T, C)
+        return self.proj(concat)                 # (B, T, C)
 
 
 if __name__ == "__main__":
