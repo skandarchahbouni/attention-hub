@@ -2,23 +2,27 @@ import torch
 import torch.nn as nn
 
 
-class SimpleSelfAttention(nn.Module):
-    """Single-head self-attention with no projections: queries = keys = values = x."""
+class SelfAttention(nn.Module):
+    """Single-head self-attention with learned query, key and value projections."""
+
+    def __init__(self, embed_dim, head_size):
+        super().__init__()
+        self.query = nn.Linear(embed_dim, head_size, bias=False)  # what a token looks for
+        self.key = nn.Linear(embed_dim, head_size, bias=False)    # what a token is matched on
+        self.value = nn.Linear(embed_dim, head_size, bias=False)  # what a token passes on
 
     def forward(self, x):
         # x: (B, T, C) = (batch, tokens, embedding dim)
-        scores = x @ x.transpose(-2, -1)         # (B, T, T) similarity of every token pair
+        q = self.query(x)                        # (B, T, H) H = head size
+        k = self.key(x)                          # (B, T, H)
+        v = self.value(x)                        # (B, T, H)
+        scores = q @ k.transpose(-2, -1)         # (B, T, T) match of every query with every key
         weights = torch.softmax(scores, dim=-1)  # (B, T, T) each row sums to 1
-        out = weights @ x                        # (B, T, C) weighted average of the tokens
-        return out, scores, weights
+        out = weights @ v                        # (B, T, H) weighted average of the values
+        return out
 
 
 if __name__ == "__main__":
-    torch.manual_seed(0)
-    torch.set_printoptions(precision=2, sci_mode=False)
-
-    x = torch.randn(2, 3, 4)  # 2 sentences, 3 tokens, 4 features per token
-    out, scores, weights = SimpleSelfAttention()(x)
-
-    for name, t in [("x", x), ("scores", scores), ("weights", weights), ("out", out)]:
-        print(f"{name} {tuple(t.shape)}\n{t}\n")
+    x = torch.randn(2, 3, 4)  # (B, T, C)
+    attention = SelfAttention(embed_dim=4, head_size=2)
+    out = attention(x)        # (B, T, H)
