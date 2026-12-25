@@ -1,25 +1,24 @@
-# 04 - Multi-head attention, vectorized (no for loop)
+# 06 - Causal multi-head self-attention
 
 `B` = batch, `T` = tokens, `C` = embedding dim, `N` = number of heads, `H = C / N` = head size.
 Here `B=2, T=3, C=4, N=2, H=2`.
 
 ```
-x (B, T, C) -> q, k, v (B, T, C) -> split (B, N, T, H) -> attention (B, N, T, H) -> concat (B, T, C) -> W_o -> out (B, T, C)
+x (B, T, C) -> q, k, v -> split (B, N, T, H) -> scores (B, N, T, T) -> MASK -> softmax -> out -> concat -> W_o -> (B, T, C)
 ```
 
-Values are rounded to 2 decimals. `batch 1, head 0, token 0` is followed through each step.
+Causal: token `t` attends only to tokens `0..t`, never to later ones.
+Values are rounded to 2 decimals. `batch 1, head 0` is followed through each step.
 
-## What changed from step 03
+## What changed from step 04
 
-| | 03: for loop | 04: vectorized |
+| | 04: self-attention | 06: causal |
 |---|---|---|
-| `W_q`, `W_k`, `W_v` | `N` layers of `(C, H)` each | one layer of `(C, C)` each |
-| heads | one after another | a dimension of the tensor: `(B, N, T, H)` |
-| split | not needed | `view` + `transpose` |
-| concat | `torch.cat` | `transpose` + `view` |
+| call | `forward(x)` | `forward(x, causal=True)` |
+| mask | none | lower triangular `(T, T)` |
+| weights above the diagonal | non-zero | 0 |
 
-With the same weights, both versions give the same output.
-The values below differ from step 03 only because the random weights are created in a different order.
+Input, weights and seed are the same as in step 04, so sections 0 to 2 are identical.
 
 ## 0. Input
 
@@ -88,109 +87,125 @@ token 2 [ 1.13, -1.06, -1.55, 0.49]   token 2 [[ 1.13, -1.06],                  
                                                 [-1.55,  0.49]]                 token 2 [-1.55,  0.49]
 ```
 
-## 3. Scores and weights: all heads at once
+## 3. Scores (same as step 04)
 
 ```python
-scores = q @ k.transpose(-2, -1)
-weights = torch.softmax(scores, dim=-1)
+scores = q @ k.transpose(-2, -1)   # (2, 2, 3, 3)
 ```
 
 ```
-(2, 2, 3, 2) @ (2, 2, 2, 3) -> (2, 2, 3, 3)
-
-                        scores                      weights
-batch 0, head 0   [ 0.00,  0.26, -0.36]      [ 0.33,  0.43,  0.23]
-                  [ 1.01,  0.25,  0.00]      [ 0.55,  0.25,  0.20]
-                  [-0.17,  0.07, -0.15]      [ 0.31,  0.38,  0.31]
-
-batch 0, head 1   [ 0.19, -0.28,  0.13]      [ 0.39,  0.24,  0.37]
-                  [-0.14,  0.89, -0.66]      [ 0.23,  0.64,  0.14]
-                  [-0.50,  0.51, -0.16]      [ 0.19,  0.53,  0.27]
-
-batch 1, head 0   [-0.04,  0.24, -0.18]      [ 0.31,  0.42,  0.27]
-                  [ 0.03,  0.17, -0.17]      [ 0.34,  0.39,  0.28]
-                  [-0.53, -1.13,  1.30]      [ 0.13,  0.07,  0.80]
-
-batch 1, head 1   [ 0.05, -0.03,  0.07]      [ 0.34,  0.31,  0.35]
-                  [ 0.50,  0.20,  0.65]      [ 0.34,  0.26,  0.40]
-                  [ 0.31, -0.29,  0.50]      [ 0.36,  0.20,  0.44]
+                   batch 1, head 0
+                   k 0    k 1    k 2
+           q 0  [ -0.04,  0.24, -0.18]
+           q 1  [  0.03,  0.17, -0.17]
+           q 2  [ -0.53, -1.13,  1.30]
 ```
 
-```
-weights[1, 0, 0] = [e^-0.04, e^0.24, e^-0.18] / sum
-                 = [0.96, 1.27, 0.84] / 3.07
-                 ≈ [0.31, 0.42, 0.27]
-```
-
-## 4. Weighted average of the values
+## 4. Causal mask (new)
 
 ```python
-out = weights @ v
+mask = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
+scores = scores.masked_fill(~mask, float("-inf"))
 ```
 
 ```
-(2, 2, 3, 3) @ (2, 2, 3, 2) -> (2, 2, 3, 2)
+mask (3, 3)        rows: query token, columns: key token
+  q 0  [ True, False, False]
+  q 1  [ True,  True, False]
+  q 2  [ True,  True,  True]
+```
 
+```
+(2, 2, 3, 3), the same (3, 3) mask is broadcast to every batch and head
+
+                        masked scores
+batch 0, head 0   [ 0.00,  -inf,  -inf]
+                  [ 1.01,  0.25,  -inf]
+                  [-0.17,  0.07, -0.15]
+
+batch 0, head 1   [ 0.19,  -inf,  -inf]
+                  [-0.14,  0.89,  -inf]
+                  [-0.50,  0.51, -0.16]
+
+batch 1, head 0   [-0.04,  -inf,  -inf]
+                  [ 0.03,  0.17,  -inf]
+                  [-0.53, -1.13,  1.30]
+
+batch 1, head 1   [ 0.05,  -inf,  -inf]
+                  [ 0.50,  0.20,  -inf]
+                  [ 0.31, -0.29,  0.50]
+```
+
+## 5. Weights: softmax on each row
+
+```python
+weights = torch.softmax(scores, dim=-1)   # e^-inf = 0
+```
+
+```
+                        weights
+batch 0, head 0   [ 1.00,  0.00,  0.00]
+                  [ 0.68,  0.32,  0.00]
+                  [ 0.31,  0.38,  0.31]
+
+batch 0, head 1   [ 1.00,  0.00,  0.00]
+                  [ 0.26,  0.74,  0.00]
+                  [ 0.19,  0.53,  0.27]
+
+batch 1, head 0   [ 1.00,  0.00,  0.00]
+                  [ 0.47,  0.53,  0.00]
+                  [ 0.13,  0.07,  0.80]
+
+batch 1, head 1   [ 1.00,  0.00,  0.00]
+                  [ 0.57,  0.43,  0.00]
+                  [ 0.36,  0.20,  0.44]
+```
+
+```
+weights[1, 0, 1] = [e^0.03, e^0.17, e^-inf] / sum
+                 = [1.03, 1.19, 0] / 2.22
+                 ≈ [0.47, 0.53, 0.00]
+```
+
+## 6. Weighted average of the values
+
+```python
+out = weights @ v   # (2, 2, 3, 2)
+```
+
+```
               head 0             head 1
 batch 0
-  token 0  [-0.42,  0.38]     [ 0.30,  0.13]
-  token 1  [-0.55,  0.41]     [ 0.59,  0.35]
+  token 0  [-1.00,  0.51]     [ 0.13,  0.11]
+  token 1  [-0.88,  0.49]     [ 0.66,  0.42]
   token 2  [-0.30,  0.35]     [ 0.51,  0.27]
 
 batch 1
-  token 0  [ 0.36, -0.01]     [ 0.50,  0.17]
-  token 1  [ 0.32, -0.01]     [ 0.47,  0.22]
+  token 0  [ 0.28, -0.34]     [ 0.31, -0.02]
+  token 1  [ 0.99, -0.36]     [ 0.55, -0.10]
   token 2  [-1.00,  0.67]     [ 0.44,  0.26]
 ```
 
-## 5. Concat the heads
-
-```python
-concat = out.transpose(1, 2).contiguous().view(B, T, C)
+```
+out[1, 0, 1] = 0.47 * v0  +  0.53 * v1  +  0 * v2   (batch 1, head 0, token 1)
+             ≈ [0.99, -0.36]
 ```
 
-```
-(2, 2, 3, 2) -> transpose (2, 3, 2, 2) -> view (2, 3, 4)
+## 7. Concat and output projection
 
-             head 0          head 1
+```
+(2, 2, 3, 2) -> concat (2, 3, 4) -> @ W_o (4, 4) -> (2, 3, 4)
+
+                       causal                        step 04 (not causal)
 batch 0
-  token 0 [-0.42,  0.38,   0.30,  0.13]
-  token 1 [-0.55,  0.41,   0.59,  0.35]
-  token 2 [-0.30,  0.35,   0.51,  0.27]
+  token 0  [-0.29, -0.36, -0.28, -0.34]     [-0.11, -0.27, -0.22, -0.15]
+  token 1  [-0.09, -0.69, -0.55, -0.45]     [-0.03, -0.52, -0.42, -0.29]
+  token 2  [ 0.00, -0.38, -0.32, -0.17]     [ 0.00, -0.38, -0.32, -0.17]
 
 batch 1
-  token 0 [ 0.36, -0.01,   0.50,  0.17]
-  token 1 [ 0.32, -0.01,   0.47,  0.22]
-  token 2 [-1.00,  0.67,   0.44,  0.26]
+  token 0  [ 0.21, -0.11, -0.08, -0.05]     [ 0.21, -0.18, -0.16,  0.04]
+  token 1  [ 0.37,  0.05,  0.02,  0.24]     [ 0.21, -0.19, -0.17,  0.02]
+  token 2  [-0.25, -0.54, -0.43, -0.37]     [-0.25, -0.54, -0.43, -0.37]
 ```
 
-## 6. Output projection
-
-```python
-out = self.proj(concat)
-```
-
-```
-(2, 3, 4) @ (4, 4) -> (2, 3, 4)
-
-W_o (4, 4)  [ 0.19, -0.30,  0.18,  0.25]
-            [ 0.36,  0.19, -0.49, -0.32]
-            [ 0.25,  0.10, -0.39, -0.29]
-            [ 0.47,  0.34, -0.22, -0.13]
-
-batch 0
-  token 0  [-0.11, -0.27, -0.22, -0.15]
-  token 1  [-0.03, -0.52, -0.42, -0.29]
-  token 2  [ 0.00, -0.38, -0.32, -0.17]
-
-batch 1
-  token 0  [ 0.21, -0.18, -0.16,  0.04]
-  token 1  [ 0.21, -0.19, -0.17,  0.02]
-  token 2  [-0.25, -0.54, -0.43, -0.37]
-```
-
-```
-out[1, 0, 0] = W_o row 0 · concat[1, 0]
-             = (0.19)(0.36) + (-0.30)(-0.01) + (0.18)(0.50) + (0.25)(0.17)
-             ≈ 0.21
-```
+The last token sees every token in both versions, so its output is unchanged.
