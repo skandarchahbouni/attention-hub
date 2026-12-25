@@ -21,7 +21,8 @@ class MultiHeadAttention(nn.Module):
         t = t.view(B, T, self.num_heads, self.head_size)  # (B, T, N, H)
         return t.transpose(1, 2)                          # (B, N, T, H)
 
-    def forward(self, x, causal=False):
+    def forward(self, x, causal=False, mask=None):
+        # mask: (B, T) bool, True = real token, False = padding
         B, T, C = x.shape
         q = self.split_heads(self.query(x))      # (B, N, T, H)
         k = self.split_heads(self.key(x))        # (B, N, T, H)
@@ -29,8 +30,12 @@ class MultiHeadAttention(nn.Module):
         scores = q @ k.transpose(-2, -1)         # (B, N, T, T) every head at once
         if causal:
             # a token may only attend to itself and to earlier tokens
-            mask = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()  # (T, T)
-            scores = scores.masked_fill(~mask, float("-inf"))  # softmax turns -inf into 0
+            causal_mask = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()  # (T, T)
+            scores = scores.masked_fill(~causal_mask, float("-inf"))  # softmax turns -inf into 0
+        if mask is not None:
+            # no token may attend to a padding token
+            key_mask = mask[:, None, None, :]    # (B, 1, 1, T)
+            scores = scores.masked_fill(~key_mask, float("-inf"))
         weights = torch.softmax(scores, dim=-1)  # (B, N, T, T)
         out = weights @ v                        # (B, N, T, H)
         concat = out.transpose(1, 2).contiguous().view(B, T, C)  # (B, T, C)
@@ -41,4 +46,6 @@ if __name__ == "__main__":
     torch.manual_seed(0)      # same values as in the README
     x = torch.randn(2, 3, 4)  # (B, T, C)
     attention = MultiHeadAttention(embed_dim=4, num_heads=2)
-    out = attention(x, causal=True)  # (B, T, C)
+    mask = torch.tensor([[True, True, True],
+                         [True, True, False]])  # last token of batch 1 is padding
+    out = attention(x, mask=mask)  # (B, T, C)
