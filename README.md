@@ -1,166 +1,187 @@
-# 09 - KV cache
+# 13 - Sliding window attention
 
-`B` = batch, `T` = new tokens in this call, `P` = past (cached) tokens, `S = P + T`, `C` = embedding dim,
-`N` = number of heads, `H = C / N` = head size.
-Here `B=2, C=4, N=2, H=2, context_size=3`: 2 prompt tokens, then 1 new token.
+`B` = batch, `T` = new tokens, `P` = cached tokens, `S = P + T`, `C` = embedding dim, `N` = number of heads,
+`H = C / N` = head size, `W` = window size.
+Here `B=2, T=4, C=4, N=2, H=2, W=3`.
+
+A token attends to itself and to the `W - 1` tokens before it. It is always causal.
 
 ```
-new x (B, T, C) -> q (B, N, T, H) ------------------------------\
-                -> k, v (B, N, T, H) -> append to cache (B, N, S, H) -> scores (B, N, T, S) -> (B, T, C)
+x (B, T, C) -> q, k, v -> scores (B, N, T, S) -> WINDOW MASK -> softmax -> out (B, T, C)
+                  \-> keep only the last W - 1 keys and values in the cache
 ```
 
-When generating, past keys and values never change, so they are stored instead of recomputed.
-Values are rounded to 2 decimals. `batch 1, head 0` is followed through each step.
+Values are rounded to 2 decimals. `batch 1` is followed through each step.
 
-## What changed from step 07
+## What changed from step 09
 
-| | 07 | 09: KV cache |
+| | 09: KV cache | 13: sliding window |
 |---|---|---|
-| input `x` | whole sequence | new tokens only |
-| k, v | recomputed every call | past ones reused, new ones appended |
-| scores | `(B, N, T, T)` | `(B, N, T, S)` |
-| causal mask | `tril()` | `tril(S - T)`, shape `(T, S)` |
-| padding mask | `(B, T)` | `(B, S)` |
-| returns | `out` | `out, (k, v)` |
+| visible to token `t` | `0 .. t` | `t-W+1 .. t` |
+| call | `forward(x, causal, mask, kv_cache)` | `forward(x, mask, kv_cache)` |
+| mask | `tril` | `tril` and `triu` |
+| cache size | grows to `context_size` | at most `W - 1` tokens |
+| cache full | stop | drop the oldest token |
 
 ## 0. Input
 
 ```
-x (2, 3, 4)          tokens 0-1 = prompt, token 2 = new token
+x (2, 4, 4)
 
 batch 0
   token 0  [-1.13, -1.15, -0.25, -0.43]
   token 1  [ 0.85,  0.69, -0.32, -2.12]
-  token 2  [ 0.47, -0.16,  1.44,  0.27]
+  token 2  [ 0.32, -1.26,  0.35,  0.31]
+  token 3  [ 0.12,  1.24,  1.12, -0.25]
 
 batch 1
-  token 0  [ 0.17,  0.87, -0.14, -0.11]
-  token 1  [ 0.93,  1.26,  2.00,  0.05]
-  token 2  [ 0.62, -0.41, -0.84, -2.32]
+  token 0  [-1.35, -1.70,  0.57,  0.79]
+  token 1  [ 0.60, -1.56, -0.34,  1.85]
+  token 2  [ 0.75, -0.59, -0.17,  0.18]
+  token 3  [ 1.39,  1.59,  0.95, -0.84]
 ```
 
-## 1. Prefill: process the prompt
+## 1. q, k, v (unchanged)
+
+```
+W_q (4, 4)
+  head 0  [-0.32, -0.23, -0.35, -0.47]
+  head 0  [-0.29,  0.43,  0.22,  0.24]
+  head 1  [ 0.03, -0.26,  0.08, -0.47]
+  head 1  [-0.36, -0.26,  0.32,  0.29]
+
+W_k (4, 4)
+  head 0  [-0.22, -0.02,  0.32,  0.50]
+  head 0  [ 0.20,  0.07,  0.34, -0.29]
+  head 1  [ 0.09, -0.39, -0.35, -0.26]
+  head 1  [ 0.23,  0.20, -0.30,  0.15]
+
+W_v (4, 4)
+  head 0  [ 0.27, -0.06,  0.02,  0.12]
+  head 0  [ 0.31,  0.48, -0.39, -0.18]
+  head 1  [ 0.20,  0.41,  0.44,  0.44]
+  head 1  [ 0.10, -0.43,  0.05, -0.31]
+
+batch 1, q
+           head 0            head 1
+  token 0  [ 0.26, -0.02]    [ 0.08,  1.34]
+  token 1  [-0.58, -0.47]    [-0.48,  0.62]
+  token 2  [-0.13, -0.46]    [ 0.07, -0.12]
+  token 3  [-0.75,  0.28]    [ 0.10, -0.86]
+
+batch 1, k
+           head 0            head 1
+  token 0  [ 0.91, -0.43]    [ 0.13, -0.70]
+  token 1  [ 0.71, -0.65]    [ 0.30,  0.20]
+  token 2  [-0.12,  0.00]    [ 0.31,  0.13]
+  token 3  [-0.45,  0.95]    [-0.60,  0.23]
+
+batch 1, v
+           head 0            head 1
+  token 0  [-0.16, -1.60]    [-0.37,  0.38]
+  token 1  [ 0.47, -0.77]    [ 0.14,  0.14]
+  token 2  [ 0.26, -0.02]    [-0.09,  0.26]
+  token 3  [ 0.20,  0.98]    [ 0.97, -0.24]
+```
+
+## 2. The window mask (new)
 
 ```python
-out, cache = attention(x[:, :2], causal=True)
+P = S - T
+ones = torch.ones(T, S, dtype=torch.bool, device=x.device)
+window = ones.tril(P).triu(P - self.window_size + 1)
 ```
 
 ```
-x (2, 2, 4) -> q, k, v (2, 2, 2, 2)        P=0, T=2, S=2
+tril(0): no future tokens      triu(-2): nothing older than 2 tokens back
 
-cache after this call: k, v (2, 2, 2, 2)
+          k0     k1     k2     k3
+  q0  [ True, False, False, False]
+  q1  [ True,  True, False, False]
+  q2  [ True,  True,  True, False]
+  q3  [False,  True,  True,  True]
+                                       q3 no longer sees token 0
+```
 
-                          k                   v
-batch 0, head 0   t0 [ 0.54, -0.48]    [-1.00,  0.51]
-                  t1 [ 0.47,  0.11]    [-0.62,  0.43]
-batch 0, head 1   t0 [-0.29, -0.73]    [ 0.13,  0.11]
-                  t1 [-0.06,  1.10]    [ 0.85,  0.53]
-batch 1, head 0   t0 [-0.24,  0.24]    [ 0.28, -0.34]
-                  t1 [-1.11, -0.12]    [ 1.60, -0.38]
-batch 1, head 1   t0 [-0.03,  0.55]    [ 0.31, -0.02]
-                  t1 [ 0.22,  0.11]    [ 0.86, -0.20]
+## 3. Scores and weights
+
+```
+(2, 2, 4, 2) @ (2, 2, 2, 4) -> (2, 2, 4, 4)
+
+batch 1, masked scores                      weights
+head 0
+  q0  [ 0.24,  -inf,  -inf,  -inf]    [ 1.00,  0.00,  0.00,  0.00]
+  q1  [-0.33, -0.11,  -inf,  -inf]    [ 0.45,  0.55,  0.00,  0.00]
+  q2  [ 0.08,  0.21,  0.02,  -inf]    [ 0.32,  0.37,  0.31,  0.00]
+  q3  [ -inf, -0.71,  0.09,  0.61]    [ 0.00,  0.14,  0.32,  0.54]
+
+head 1
+  q0  [-0.92,  -inf,  -inf,  -inf]    [ 1.00,  0.00,  0.00,  0.00]
+  q1  [-0.49, -0.02,  -inf,  -inf]    [ 0.38,  0.62,  0.00,  0.00]
+  q2  [ 0.09,  0.00,  0.01,  -inf]    [ 0.35,  0.32,  0.32,  0.00]
+  q3  [ -inf, -0.14, -0.08, -0.26]    [ 0.00,  0.34,  0.36,  0.30]
 ```
 
 ```
-scores, batch 1, head 0         weights
-  q0 [-0.04,  -inf]             [ 1.00,  0.00]
-  q1 [ 0.03,  0.17]             [ 0.47,  0.53]
+weights[1, 0, 3] = [0, e^-0.71, e^0.09, e^0.61] / sum
+                 = [0, 0.49, 1.09, 1.84] / 3.42
+                 = [ 0.00,  0.14,  0.32,  0.54]
 ```
 
+## 4. Output
+
 ```
-out (2, 2, 4)
+out = weights @ v  ->  concat  ->  @ W_o
+
+W_o (4, 4)
+  [-0.47,  0.44,  0.38, -0.50]
+  [ 0.09, -0.08, -0.08, -0.23]
+  [ 0.19, -0.30,  0.18,  0.25]
+  [ 0.36,  0.19, -0.49, -0.32]
+
+             sliding window (W=3)                full causal (step 09)
 batch 0
-  token 0  [-0.29, -0.36, -0.28, -0.34]
-  token 1  [-0.09, -0.69, -0.55, -0.45]
+  token 0  [-0.82,  0.00,  0.11,  0.09]     [-0.82,  0.00,  0.11,  0.09]
+  token 1  [-0.63, -0.03,  0.02,  0.12]     [-0.63, -0.03,  0.02,  0.12]
+  token 2  [-0.53, -0.05,  0.07,  0.07]     [-0.53, -0.05,  0.07,  0.07]
+  token 3  [ 0.25, -0.10, -0.14,  0.02]     [ 0.04, -0.09, -0.12,  0.08]
 batch 1
-  token 0  [ 0.21, -0.11, -0.08, -0.05]
-  token 1  [ 0.37,  0.05,  0.02,  0.24]
+  token 0  [-0.97,  0.06,  0.47, -0.30]     [-0.97,  0.06,  0.47, -0.30]
+  token 1  [-0.73,  0.06,  0.42, -0.19]     [-0.73,  0.06,  0.42, -0.19]
+  token 2  [-0.63,  0.04,  0.32, -0.11]     [-0.63,  0.04,  0.32, -0.11]
+  token 3  [ 0.15, -0.05,  0.00, -0.01]     [-0.11, -0.04,  0.04,  0.03]
 ```
 
-## 2. New token: project only that token
+Tokens 0 to 2 are identical, because their whole history fits in the window. Only token 3 differs.
+
+## 5. Cache with a fixed size
 
 ```python
-out, cache = attention(x[:, 2:], causal=True, kv_cache=cache)
+start = max(S - (self.window_size - 1), 0)
+k, v = k[:, :, start:], v[:, :, start:]
 ```
-
-```
-x (2, 1, 4) -> q, k, v (2, 2, 1, 2)        P=2, T=1, S=3
-
-                        q                  new k               new v
-batch 0, head 0   [ 0.05,  0.40]      [-0.46, -0.31]      [ 0.77,  0.10]
-batch 0, head 1   [ 0.49,  0.49]      [ 0.20, -0.54]      [ 0.13, -0.12]
-batch 1, head 0   [ 1.13, -1.06]      [ 1.11, -0.04]      [-1.44,  0.93]
-batch 1, head 1   [-1.55,  0.49]      [-0.09,  0.74]      [ 0.36,  0.69]
-```
-
-## 3. Append to the cache
 
 ```python
-k = torch.cat([past_k, k], dim=2)   # same for v
+out, cache = attention(x[:, :3])                    # prompt
+out, cache = attention(x[:, 3:], kv_cache=cache)    # new token
 ```
 
 ```
-(2, 2, 2, 2) + (2, 2, 1, 2) -> (2, 2, 3, 2)
+                  used in scores      kept in cache (W - 1 = 2)
+prompt            [t0, t1, t2]        [t1, t2]        t0 dropped
+new token         [t1, t2, t3]        [t2, t3]        t1 dropped
 
-batch 1, head 0           k                   v
-  cached     t0  [-0.24,  0.24]      [ 0.28, -0.34]
-  cached     t1  [-1.11, -0.12]      [ 1.60, -0.38]
-  new        t2  [ 1.11, -0.04]      [-1.44,  0.93]
+cache shape of k, v: (2, 2, 2, 2) after every call
+```
+
+```
+batch 1, head 0       k after prompt          k after new token
+                  t1  [ 0.71, -0.65]        t2  [-0.12,  0.00]
+                  t2  [-0.12,  0.00]        t3  [-0.45,  0.95]
 ```
 
 > [!IMPORTANT]
-> **The cache cannot grow past the context size.** It is never overwritten: when it is full, generation stops.
->
-> ```python
-> assert S <= self.context_size, f"context size exceeded: {S} > {self.context_size}"
-> ```
+> **The cache no longer grows.** Old tokens are dropped, so there is no context size assertion in this attention layer.
 
-```
-context_size = 3
-
-prefill      [t0, t1, __]    S = 2  ok
-new token    [t0, t1, t2]    S = 3  ok, cache is full
-one more     [t0, t1, t2] t3 S = 4  AssertionError: context size exceeded: 4 > 3
-```
-
-## 4. Scores and weights: one row only
-
-```
-q (2, 2, 1, 2) @ k.T (2, 2, 2, 3) -> scores (2, 2, 1, 3)
-
-mask = torch.ones(1, 3).tril(2) -> [ True, True, True]     the new token sees everything
-
-                       scores                     weights
-batch 0, head 0   [-0.17,  0.07, -0.15]     [ 0.31,  0.38,  0.31]
-batch 0, head 1   [-0.50,  0.51, -0.16]     [ 0.19,  0.53,  0.27]
-batch 1, head 0   [-0.53, -1.13,  1.30]     [ 0.13,  0.07,  0.80]
-batch 1, head 1   [ 0.31, -0.29,  0.50]     [ 0.36,  0.20,  0.44]
-```
-
-```
-weights[1, 0] = [e^-0.53, e^-1.13, e^1.30] / sum
-              = [0.59, 0.32, 3.67] / 4.58
-              = [0.13, 0.07, 0.80]
-```
-
-## 5. Output
-
-```
-weights @ v (2, 2, 1, 2) -> concat (2, 1, 4) -> @ W_o -> (2, 1, 4)
-
-             head 0          head 1          after W_o
-batch 0  [-0.30,  0.35,   0.51,  0.27]   [ 0.00, -0.38, -0.32, -0.17]
-batch 1  [-1.00,  0.67,   0.44,  0.26]   [-0.25, -0.54, -0.43, -0.37]
-```
-
-```
-head 0, batch 1:  0.13 * v0  +  0.07 * v1  +  0.80 * v2  ≈ [-1.00, 0.67]
-```
-
-## 6. Same result as without a cache
-
-```
-              full pass (causal)                prefill + new token
-batch 0, t2   [ 0.00, -0.38, -0.32, -0.17]      [ 0.00, -0.38, -0.32, -0.17]
-batch 1, t2   [-0.25, -0.54, -0.43, -0.37]      [-0.25, -0.54, -0.43, -0.37]
-```
+With a padding `mask`, pass one entry per token seen so far; the layer keeps the last `S`.
+A padding token can always attend to itself, so no row is ever fully masked (which would give `nan`).
