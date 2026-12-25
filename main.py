@@ -2,8 +2,8 @@ import torch
 import torch.nn as nn
 
 
-class MultiHeadAttention(nn.Module):
-    """Multi-head attention: all heads computed in parallel, no for loop."""
+class MultiQueryAttention(nn.Module):
+    """Multi-query attention: N query heads share one key head and one value head."""
 
     def __init__(self, embed_dim, num_heads, context_size):
         super().__init__()
@@ -11,10 +11,9 @@ class MultiHeadAttention(nn.Module):
         self.num_heads = num_heads
         self.context_size = context_size   # max tokens: past + new
         self.head_size = embed_dim // num_heads
-        # one (C, C) layer holds the projections of all the heads
-        self.query = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.key = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.value = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.query = nn.Linear(embed_dim, embed_dim, bias=False)       # N query heads
+        self.key = nn.Linear(embed_dim, self.head_size, bias=False)    # 1 shared key head
+        self.value = nn.Linear(embed_dim, self.head_size, bias=False)  # 1 shared value head
         self.proj = nn.Linear(embed_dim, embed_dim, bias=False)  # mixes the heads' outputs
 
     def split_heads(self, t):
@@ -27,16 +26,16 @@ class MultiHeadAttention(nn.Module):
         # mask: (B, S) bool, True = real token, False = padding (S = past + new tokens)
         B, T, C = x.shape
         q = self.split_heads(self.query(x))      # (B, N, T, H)
-        k = self.split_heads(self.key(x))        # (B, N, T, H)
-        v = self.split_heads(self.value(x))      # (B, N, T, H)
+        k = self.key(x).unsqueeze(1)             # (B, 1, T, H) 1 = shared by all heads
+        v = self.value(x).unsqueeze(1)           # (B, 1, T, H)
         if kv_cache is not None:
-            past_k, past_v = kv_cache            # (B, N, P, H) P = past tokens
-            k = torch.cat([past_k, k], dim=2)    # (B, N, S, H) S = P + T
-            v = torch.cat([past_v, v], dim=2)    # (B, N, S, H)
+            past_k, past_v = kv_cache            # (B, 1, P, H) P = past tokens
+            k = torch.cat([past_k, k], dim=2)    # (B, 1, S, H) S = P + T
+            v = torch.cat([past_v, v], dim=2)    # (B, 1, S, H)
         S = k.size(2)                            # S = T without a cache
         # *** CONTEXT LIMIT: the cache is never overwritten, a full cache means stop ***
         assert S <= self.context_size, f"context size exceeded: {S} > {self.context_size}"
-        scores = q @ k.transpose(-2, -1)         # (B, N, T, S) every head at once
+        scores = q @ k.transpose(-2, -1)         # (B, N, T, S) k is broadcast over the N heads
         if causal:
             # a token may only attend to itself and to earlier tokens
             # the diagonal is shifted by the P = S - T past tokens, which are all visible
@@ -47,7 +46,7 @@ class MultiHeadAttention(nn.Module):
             key_mask = mask[:, None, None, :]    # (B, 1, 1, S)
             scores = scores.masked_fill(~key_mask, float("-inf"))
         weights = torch.softmax(scores, dim=-1)  # (B, N, T, S)
-        out = weights @ v                        # (B, N, T, H)
+        out = weights @ v                        # (B, N, T, H) v is broadcast too
         concat = out.transpose(1, 2).contiguous().view(B, T, C)  # (B, T, C)
         out = self.proj(concat)                  # (B, T, C)
         return out, (k, v)                       # pass (k, v) back in on the next call
@@ -56,7 +55,7 @@ class MultiHeadAttention(nn.Module):
 if __name__ == "__main__":
     torch.manual_seed(0)      # same values as in the README
     x = torch.randn(2, 3, 4)  # (B, T, C)
-    attention = MultiHeadAttention(embed_dim=4, num_heads=2, context_size=3)
+    attention = MultiQueryAttention(embed_dim=4, num_heads=2, context_size=3)
     # 1) process the prompt (first 2 tokens) and keep their keys and values
     out, cache = attention(x[:, :2], causal=True)
     # 2) process only the new token, reusing the cache
